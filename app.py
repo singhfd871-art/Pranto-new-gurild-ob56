@@ -20,6 +20,7 @@ import string
 import struct
 import sys
 import time
+import threading
 import traceback
 import uuid
 import warnings
@@ -86,6 +87,7 @@ DEVICES_FILE = os.path.join(CURRENT_DIR, "devices.json")
 GLORY_FILE = os.path.join(CURRENT_DIR, "glory.json")
 CLAN_HISTORY_FILE = os.path.join(CURRENT_DIR, "clan_history.json")
 USERS_FILE = os.path.join(CURRENT_DIR, "users.json")
+SESSIONS_FILE = os.path.join(CURRENT_DIR, "sessions.json")
 COUPONS_FILE = os.path.join(CURRENT_DIR, "coupons.json")
 NOTICES_FILE = os.path.join(CURRENT_DIR, "notices.json")
 TEAMS_DIR = os.path.join(CURRENT_DIR, "teams")
@@ -164,6 +166,10 @@ def _normalize_server_url(url: Optional[str], region: str = "BD") -> str:
 
 
 _sessions: Dict[str, dict] = {}
+_sessions_loaded = False
+_sessions_lock = threading.RLock()
+_users_lock = threading.RLock()
+SESSION_TTL = 30 * 24 * 60 * 60  # 30 days; persisted server-side
 _team_states: Dict[str, dict] = {}
 _global_match_counter: Dict[str, int] = {}
 _global_match_lock = asyncio.Lock()
@@ -464,25 +470,31 @@ def load_users() -> dict:
     try:
         with open(USERS_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-            # Ensure admin account is synced with ADMIN_PASSWORD ("PRANTO")
-            admin_pwd_hash = hashlib.sha256(ADMIN_PASSWORD.encode()).hexdigest()
-            if "admin" not in data or data.get("admin", {}).get("password") != admin_pwd_hash:
-                data["admin"] = {
-                    "password": admin_pwd_hash,
-                    "is_admin": True,
-                    "credits": 999999,
-                    "guilds": data.get("admin", {}).get("guilds", []),
-                    "created": data.get("admin", {}).get("created", time.time()),
-                }
-                save_users(data)
-            return data
-    except Exception:
+        if not isinstance(data, dict):
+            raise ValueError("users.json must contain a JSON object")
+
+        # Updating the admin password must NEVER reset the saved credit balance.
+        admin = data.setdefault("admin", {})
+        admin.setdefault("credits", 999999)
+        admin.setdefault("guilds", [])
+        admin.setdefault("created", time.time())
+        admin["password"] = hashlib.sha256(ADMIN_PASSWORD.encode()).hexdigest()
+        admin["is_admin"] = True
+        save_users(data)
+        return data
+    except Exception as exc:
+        print_error(f"Could not load users.json: {exc}")
         return {}
 
 
 def save_users(users: dict):
-    with open(USERS_FILE, "w", encoding="utf-8") as f:
+    # Atomic replace prevents a partially-written users.json after interruption.
+    tmp = USERS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(users, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, USERS_FILE)
 
 
 def load_coupons() -> dict:
@@ -525,14 +537,68 @@ def _hash_password(pw: str) -> str:
 
 
 def _make_session_token() -> str:
-    return secrets.token_urlsafe(32)
+    return secrets.token_urlsafe(48)
+
+
+def _load_sessions() -> None:
+    global _sessions_loaded
+    with _sessions_lock:
+        if _sessions_loaded:
+            return
+        _sessions_loaded = True
+        try:
+            with open(SESSIONS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            now = time.time()
+            if isinstance(data, dict):
+                for token, record in data.items():
+                    if isinstance(record, dict) and float(record.get("expires_at", 0)) > now:
+                        _sessions[token] = record
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            print_error(f"Could not load sessions.json: {exc}")
+
+
+def _save_sessions() -> None:
+    with _sessions_lock:
+        tmp = SESSIONS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_sessions, f, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, SESSIONS_FILE)
+
+
+def _new_session(username: str, is_admin: bool = False) -> str:
+    _load_sessions()
+    token = _make_session_token()
+    now = time.time()
+    with _sessions_lock:
+        _sessions[token] = {
+            "username": username,
+            "is_admin": bool(is_admin),
+            "created": now,
+            "expires_at": now + SESSION_TTL,
+        }
+        _save_sessions()
+    return token
 
 
 def _current_user(request):
+    _load_sessions()
     token = request.cookies.get("session")
-    if not token or token not in _sessions:
+    if not token:
         return None
-    return _sessions[token]
+    with _sessions_lock:
+        record = _sessions.get(token)
+        if not record:
+            return None
+        if float(record.get("expires_at", 0)) <= time.time():
+            _sessions.pop(token, None)
+            _save_sessions()
+            return None
+        return record
 
 
 # ==================== TEAMS STORAGE ====================
@@ -2718,26 +2784,35 @@ async def api_login(request):
     user_rec = users.get(u)
     if not user_rec or user_rec.get("password") != _hash_password(p):
         return aiohttp.web.json_response({"ok": False, "error": "Invalid credentials"})
-    tok = _make_session_token()
-    _sessions[tok] = {"username": u, "is_admin": user_rec.get("is_admin", False)}
+    tok = _new_session(u, user_rec.get("is_admin", False))
     resp = aiohttp.web.json_response({"ok": True, "is_admin": user_rec.get("is_admin", False)})
-    resp.set_cookie("session", tok, max_age=86400 * 7, httponly=True)
+    resp.set_cookie(
+        "session", tok, max_age=SESSION_TTL, httponly=True,
+        secure=request.secure, samesite="Lax", path="/"
+    )
     return resp
 
 
 async def api_logout(request):
+    _load_sessions()
     tok = request.cookies.get("session")
-    if tok and tok in _sessions:
-        del _sessions[tok]
+    if tok:
+        with _sessions_lock:
+            _sessions.pop(tok, None)
+            _save_sessions()
     resp = aiohttp.web.json_response({"ok": True})
-    resp.del_cookie("session")
+    resp.del_cookie("session", path="/")
     return resp
 
 
 async def api_me(request):
     s = _current_user(request)
     if not s:
-        return aiohttp.web.json_response({"ok": False, "error": "Not authenticated"})
+        return aiohttp.web.json_response(
+            {"ok": False, "error": "Not authenticated"},
+            status=401,
+            headers={"Cache-Control": "no-store"},
+        )
     users = load_users()
     user_rec = users.get(s["username"], {})
     return aiohttp.web.json_response({
@@ -2755,17 +2830,21 @@ async def api_redeem(request):
         return aiohttp.web.json_response({"ok": False, "error": "Not logged in"})
     body = await request.json()
     code = str(body.get("code", "")).strip().upper()
-    coupons = load_coupons()
-    if code not in coupons or coupons[code].get("used_by"):
-        return aiohttp.web.json_response({"ok": False, "error": "Invalid or expired coupon"})
-    credits = coupons[code].get("credits", 0)
-    coupons[code]["used_by"] = s["username"]
-    coupons[code]["used_at"] = time.time()
-    save_coupons(coupons)
-    users = load_users()
-    users[s["username"]]["credits"] = users[s["username"]].get("credits", 0) + credits
-    save_users(users)
-    return aiohttp.web.json_response({"ok": True, "credits_added": credits, "new_balance": users[s["username"]]["credits"]})
+    with _users_lock:
+        coupons = load_coupons()
+        if code not in coupons or coupons[code].get("used_by"):
+            return aiohttp.web.json_response({"ok": False, "error": "Invalid or expired coupon"})
+        users = load_users()
+        user = users.get(s["username"])
+        if not user:
+            return aiohttp.web.json_response({"ok": False, "error": "User account not found"}, status=404)
+        credits = max(0, int(coupons[code].get("credits", 0)))
+        user["credits"] = max(0, int(user.get("credits", 0))) + credits
+        coupons[code]["used_by"] = s["username"]
+        coupons[code]["used_at"] = time.time()
+        save_users(users)
+        save_coupons(coupons)
+    return aiohttp.web.json_response({"ok": True, "credits_added": credits, "new_balance": user["credits"]})
 
 
 async def api_start_guild(request):
@@ -2780,21 +2859,27 @@ async def api_start_guild(request):
         return aiohttp.web.json_response({"ok": False, "error": "Guild / Clan ID is required"})
     if bot_state.creating:
         return aiohttp.web.json_response({"ok": False, "error": "Another squad launch is already in progress. Wait a moment and retry."})
-    users = load_users()
-    u = users.get(s["username"])
-    if not u or u.get("credits", 0) < count:
-        return aiohttp.web.json_response({"ok": False, "error": f"Insufficient credits (Need {count}, Have {u.get('credits', 0)})"})
-    u["credits"] -= count
-    u.setdefault("guilds", []).append({
-        "guild_id": guild_id,
-        "clan_id": guild_id,
-        "count": count,
-        "region": region,
-        "at": time.time()
-    })
-    save_users(users)
+    with _users_lock:
+        users = load_users()
+        u = users.get(s["username"])
+        balance = int(u.get("credits", 0)) if u else 0
+        if not u or balance < count:
+            return aiohttp.web.json_response({
+                "ok": False,
+                "error": f"Insufficient credits (Need {count}, Have {balance})"
+            }, status=400)
+        u["credits"] = balance - count
+        u.setdefault("guilds", []).append({
+            "guild_id": guild_id,
+            "clan_id": guild_id,
+            "count": count,
+            "region": region,
+            "at": time.time()
+        })
+        save_users(users)
+        credits_left = u["credits"]
     asyncio.create_task(create_four_accounts(region, guild_id, count, "PRANTO", owner_username=s["username"]))
-    return aiohttp.web.json_response({"ok": True, "credits_left": u["credits"]})
+    return aiohttp.web.json_response({"ok": True, "credits_left": credits_left})
 
 
 async def api_teams(request):
@@ -3559,10 +3644,12 @@ async def api_admin_login(request):
         body = await request.json()
         if str(body.get("password", "")) != ADMIN_PASSWORD:
             return aiohttp.web.json_response({"ok": False, "error": "Incorrect admin password"})
-        token = _make_session_token()
-        _sessions[token] = {"username": "__admin__", "is_admin": True, "created": time.time()}
+        token = _new_session("__admin__", True)
         resp = aiohttp.web.json_response({"ok": True})
-        resp.set_cookie("session", token, max_age=86400, httponly=True, samesite="Lax")
+        resp.set_cookie(
+            "session", token, max_age=SESSION_TTL, httponly=True,
+            secure=request.secure, samesite="Lax", path="/"
+        )
         return resp
     except Exception as e:
         return aiohttp.web.json_response({"ok": False, "error": str(e)})
