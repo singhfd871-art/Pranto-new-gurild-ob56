@@ -978,9 +978,24 @@ function switchTab(name, btn){
 
 async function loadMe(){
     try{
-        const r = await fetch("/api/auth/me");
+        const r = await fetch("/api/auth/me", {
+            method: "GET",
+            credentials: "same-origin",
+            cache: "no-store"
+        });
+        if(r.status === 401){
+            location.href = "/";
+            return;
+        }
+        if(!r.ok) throw new Error("Account status request failed: " + r.status);
         const d = await r.json();
-        if(!d.ok){ location.href = "/"; return; }
+        if(!d.ok){
+            if(d.error === "Not authenticated"){
+                location.href = "/";
+                return;
+            }
+            throw new Error(d.error || "Could not load account");
+        }
         me = d;
         document.getElementById("credits-value").innerText = d.credits;
         const initial = (d.username || "U")[0].toUpperCase();
@@ -989,9 +1004,11 @@ async function loadMe(){
         document.getElementById("acc-credits").innerText = d.credits;
         document.getElementById("avatar-uname").innerText = "@" + d.username;
         updateLaunchButton();
-    }catch(e){ location.href = "/"; }
+    }catch(e){
+        console.warn("Temporary account refresh failure:", e);
+        toast("Connection problem. Your login was not cleared; try refreshing in a moment.", "error");
+    }
 }
-
 function updateLaunchButton(){
     const count = parseInt(document.getElementById("g-count").value, 10) || 1;
     document.getElementById("g-cost").innerText = count + " credit" + (count > 1 ? "s" : "");
