@@ -94,6 +94,117 @@ TEAMS_DIR = os.path.join(CURRENT_DIR, "teams")
 TEMPLATES_DIR = os.path.join(CURRENT_DIR, "templates")
 ASSETS_DIR = os.path.join(CURRENT_DIR, "assets")
 
+# Persistent JSON records are stored in Neon PostgreSQL when DATABASE_URL is set.
+# Local JSON files remain as a one-time migration source and a local fallback
+# when DATABASE_URL is not configured.
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+_PG_STORE_TABLE = "pranto_app_json_store"
+_PG_STORE_LOCK = threading.RLock()
+_PG_STORE_READY = False
+_JSON_MISSING = object()
+
+
+def _pg_connect():
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is not configured")
+    try:
+        import psycopg2
+    except ImportError as exc:
+        raise RuntimeError("PostgreSQL driver missing. Add psycopg2-binary to requirements.txt") from exc
+    return psycopg2.connect(DATABASE_URL, connect_timeout=15, sslmode="require")
+
+
+def _pg_init_store() -> None:
+    """Create the durable key/value table and safely import existing JSON files."""
+    global _PG_STORE_READY
+    if not DATABASE_URL or _PG_STORE_READY:
+        return
+    with _PG_STORE_LOCK:
+        if _PG_STORE_READY:
+            return
+        import psycopg2.extras
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"CREATE TABLE IF NOT EXISTS {_PG_STORE_TABLE} ("
+                    "store_key TEXT PRIMARY KEY, payload JSONB NOT NULL, "
+                    "updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"
+                )
+                # Import only when a key is absent in PostgreSQL; never overwrite
+                # database data with an older local file during later deploys.
+                legacy_files = {
+                    "users": USERS_FILE,
+                    "sessions": SESSIONS_FILE,
+                    "coupons": COUPONS_FILE,
+                    "notices": NOTICES_FILE,
+                    "glory": GLORY_FILE,
+                    "clan_history": CLAN_HISTORY_FILE,
+                }
+                for store_key, file_path in legacy_files.items():
+                    if not os.path.isfile(file_path):
+                        continue
+                    try:
+                        with open(file_path, "r", encoding="utf-8") as fp:
+                            legacy_data = json.load(fp)
+                        cur.execute(
+                            f"INSERT INTO {_PG_STORE_TABLE} (store_key, payload) VALUES (%s, %s) "
+                            "ON CONFLICT (store_key) DO NOTHING",
+                            (store_key, psycopg2.extras.Json(legacy_data)),
+                        )
+                    except Exception as exc:
+                        print_error(f"Could not migrate {os.path.basename(file_path)} to PostgreSQL: {exc}")
+                        raise
+        _PG_STORE_READY = True
+        print_success("Neon PostgreSQL storage is ready; legacy JSON migration checked.")
+
+
+def _pg_load_json(store_key: str, legacy_path: str):
+    if not DATABASE_URL:
+        return _JSON_MISSING
+    _pg_init_store()
+    with _pg_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT payload FROM {_PG_STORE_TABLE} WHERE store_key = %s",
+                (store_key,),
+            )
+            row = cur.fetchone()
+            if row is not None:
+                return row[0]
+            # No database row and no legacy file: caller will create its default.
+            if os.path.isfile(legacy_path):
+                with open(legacy_path, "r", encoding="utf-8") as fp:
+                    value = json.load(fp)
+                import psycopg2.extras
+                cur.execute(
+                    f"INSERT INTO {_PG_STORE_TABLE} (store_key, payload) VALUES (%s, %s) "
+                    "ON CONFLICT (store_key) DO NOTHING",
+                    (store_key, psycopg2.extras.Json(value)),
+                )
+                cur.execute(
+                    f"SELECT payload FROM {_PG_STORE_TABLE} WHERE store_key = %s",
+                    (store_key,),
+                )
+                row = cur.fetchone()
+                return row[0] if row else value
+    return _JSON_MISSING
+
+
+def _pg_save_json(store_key: str, value) -> None:
+    if not DATABASE_URL:
+        return
+    _pg_init_store()
+    import psycopg2.extras
+    with _pg_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"INSERT INTO {_PG_STORE_TABLE} (store_key, payload, updated_at) "
+                "VALUES (%s, %s, NOW()) "
+                "ON CONFLICT (store_key) DO UPDATE SET "
+                "payload = EXCLUDED.payload, updated_at = NOW()",
+                (store_key, psycopg2.extras.Json(value)),
+            )
+
 os.makedirs(TEAMS_DIR, exist_ok=True)
 os.makedirs(TEMPLATES_DIR, exist_ok=True)
 os.makedirs(ASSETS_DIR, exist_ok=True)
@@ -399,25 +510,33 @@ def _load_glory() -> int:
     global _glory_memo
     if _glory_memo is not None:
         return _glory_memo
-    if os.path.exists(GLORY_FILE):
-        try:
+    try:
+        data = _pg_load_json("glory", GLORY_FILE)
+        if data is _JSON_MISSING and os.path.exists(GLORY_FILE):
             with open(GLORY_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                _glory_memo = int(data.get("glory", 0))
-                return _glory_memo
-        except Exception:
-            pass
+        if isinstance(data, dict):
+            _glory_memo = int(data.get("glory", 0))
+            return _glory_memo
+    except Exception as exc:
+        print_error(f"Could not load glory from persistent storage: {exc}")
+        if DATABASE_URL:
+            raise
+    _glory_memo = 0
     return 0
 
 
 def _save_glory(n: int) -> None:
     global _glory_memo
     _glory_memo = int(n)
+    payload = {"glory": int(n), "updated_at": datetime.now().isoformat()}
+    _pg_save_json("glory", payload)
     try:
         with open(GLORY_FILE, "w", encoding="utf-8") as f:
-            json.dump({"glory": n, "updated_at": datetime.now().isoformat()}, f, separators=(",", ":"))
-    except Exception:
-        pass
+            json.dump(payload, f, separators=(",", ":"))
+    except Exception as exc:
+        if not DATABASE_URL:
+            print_error(f"Could not save glory.json: {exc}")
 
 
 async def add_glory(n: int = 1) -> int:
@@ -455,25 +574,26 @@ async def _get_total_match_count() -> int:
 
 # ==================== USERS & COUPONS ====================
 def load_users() -> dict:
-    if not os.path.exists(USERS_FILE):
-        default_users = {
-            "admin": {
-                "password": hashlib.sha256(ADMIN_PASSWORD.encode()).hexdigest(),
-                "is_admin": True,
-                "credits": 999999,
-                "guilds": [],
-                "created": time.time(),
-            }
-        }
-        save_users(default_users)
-        return default_users
     try:
-        with open(USERS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = _pg_load_json("users", USERS_FILE)
+        if data is _JSON_MISSING:
+            if not os.path.exists(USERS_FILE):
+                data = {
+                    "admin": {
+                        "password": hashlib.sha256(ADMIN_PASSWORD.encode()).hexdigest(),
+                        "is_admin": True,
+                        "credits": 999999,
+                        "guilds": [],
+                        "created": time.time(),
+                    }
+                }
+            else:
+                with open(USERS_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
         if not isinstance(data, dict):
             raise ValueError("users.json must contain a JSON object")
 
-        # Updating the admin password must NEVER reset the saved credit balance.
+        # Keep existing admin balance/history; only refresh authentication settings.
         admin = data.setdefault("admin", {})
         admin.setdefault("credits", 999999)
         admin.setdefault("guilds", [])
@@ -483,12 +603,14 @@ def load_users() -> dict:
         save_users(data)
         return data
     except Exception as exc:
-        print_error(f"Could not load users.json: {exc}")
+        print_error(f"Could not load users from persistent storage: {exc}")
+        if DATABASE_URL:
+            raise
         return {}
 
 
 def save_users(users: dict):
-    # Atomic replace prevents a partially-written users.json after interruption.
+    _pg_save_json("users", users)
     tmp = USERS_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(users, f, indent=2)
@@ -498,36 +620,50 @@ def save_users(users: dict):
 
 
 def load_coupons() -> dict:
-    if not os.path.exists(COUPONS_FILE):
-        default_coupons = {
-            "PRANTO-PRO-GLORY": {"credits": 500, "created": time.time(), "used_by": None},
-            "PRANTO-WELCOME": {"credits": 50, "created": time.time(), "used_by": None},
-        }
-        save_coupons(default_coupons)
-        return default_coupons
     try:
+        data = _pg_load_json("coupons", COUPONS_FILE)
+        if data is not _JSON_MISSING:
+            return data if isinstance(data, dict) else {}
+        if not os.path.exists(COUPONS_FILE):
+            default_coupons = {
+                "PRANTO-PRO-GLORY": {"credits": 500, "created": time.time(), "used_by": None},
+                "PRANTO-WELCOME": {"credits": 50, "created": time.time(), "used_by": None},
+            }
+            save_coupons(default_coupons)
+            return default_coupons
         with open(COUPONS_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
-    except Exception:
+    except Exception as exc:
+        print_error(f"Could not load coupons: {exc}")
+        if DATABASE_URL:
+            raise
         return {}
 
 
 def save_coupons(coupons: dict):
+    _pg_save_json("coupons", coupons)
     with open(COUPONS_FILE, "w", encoding="utf-8") as f:
         json.dump(coupons, f, indent=2)
 
 
 def load_notices() -> list:
-    if not os.path.exists(NOTICES_FILE):
-        return []
     try:
+        data = _pg_load_json("notices", NOTICES_FILE)
+        if data is not _JSON_MISSING:
+            return data if isinstance(data, list) else []
+        if not os.path.exists(NOTICES_FILE):
+            return []
         with open(NOTICES_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
-    except Exception:
+    except Exception as exc:
+        print_error(f"Could not load notices: {exc}")
+        if DATABASE_URL:
+            raise
         return []
 
 
 def save_notices(notices: list):
+    _pg_save_json("notices", notices)
     with open(NOTICES_FILE, "w", encoding="utf-8") as f:
         json.dump(notices, f, indent=2)
 
@@ -545,23 +681,30 @@ def _load_sessions() -> None:
     with _sessions_lock:
         if _sessions_loaded:
             return
-        _sessions_loaded = True
         try:
-            with open(SESSIONS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = _pg_load_json("sessions", SESSIONS_FILE)
+            if data is _JSON_MISSING:
+                try:
+                    with open(SESSIONS_FILE, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                except FileNotFoundError:
+                    data = {}
             now = time.time()
             if isinstance(data, dict):
                 for token, record in data.items():
                     if isinstance(record, dict) and float(record.get("expires_at", 0)) > now:
                         _sessions[token] = record
-        except FileNotFoundError:
-            pass
+            _sessions_loaded = True
         except Exception as exc:
-            print_error(f"Could not load sessions.json: {exc}")
+            print_error(f"Could not load sessions from persistent storage: {exc}")
+            if DATABASE_URL:
+                raise
+            _sessions_loaded = True
 
 
 def _save_sessions() -> None:
     with _sessions_lock:
+        _pg_save_json("sessions", _sessions)
         tmp = SESSIONS_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(_sessions, f, separators=(",", ":"))
@@ -3280,16 +3423,19 @@ def _load_clan_history() -> dict:
     now = time.time()
     if _clan_history_memo is not None and (now - _clan_history_memo_time) < _CLAN_HISTORY_MEMO_TTL:
         return _clan_history_memo
-    if os.path.exists(CLAN_HISTORY_FILE):
-        try:
+    try:
+        d = _pg_load_json("clan_history", CLAN_HISTORY_FILE)
+        if d is _JSON_MISSING and os.path.exists(CLAN_HISTORY_FILE):
             with open(CLAN_HISTORY_FILE, "r", encoding="utf-8") as f:
                 d = json.load(f)
-                if isinstance(d, dict):
-                    _clan_history_memo = d
-                    _clan_history_memo_time = now
-                    return d
-        except Exception:
-            pass
+        if isinstance(d, dict):
+            _clan_history_memo = d
+            _clan_history_memo_time = now
+            return d
+    except Exception as exc:
+        print_error(f"Could not load clan history: {exc}")
+        if DATABASE_URL:
+            raise
     return {}
 
 
@@ -3297,13 +3443,15 @@ def _save_clan_history(data: dict) -> None:
     global _clan_history_memo, _clan_history_memo_time
     _clan_history_memo = data
     _clan_history_memo_time = time.time()
+    _pg_save_json("clan_history", data)
     try:
         tmp = CLAN_HISTORY_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, separators=(",", ":"))
         os.replace(tmp, CLAN_HISTORY_FILE)
-    except Exception:
-        pass
+    except Exception as exc:
+        if not DATABASE_URL:
+            print_error(f"Could not save clan history: {exc}")
 
 
 def _jwt_is_fresh(tok: str, server_time: Any = None, cached_at: Any = None) -> Tuple[bool, str]:
@@ -4005,6 +4153,8 @@ def create_web_app() -> aiohttp.web.Application:
 
 
 async def main():
+    if DATABASE_URL:
+        _pg_init_store()
     print_colored("========================================================", Colors.MAGENTA)
     print_colored("          J X E   B R   R A N K   G L O R Y             ", Colors.MAGENTA)
     print_colored("        Modern Web System - Free Fire Automation        ", Colors.CYAN)
