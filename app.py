@@ -20,7 +20,6 @@ import string
 import struct
 import sys
 import time
-import threading
 import traceback
 import uuid
 import warnings
@@ -87,123 +86,11 @@ DEVICES_FILE = os.path.join(CURRENT_DIR, "devices.json")
 GLORY_FILE = os.path.join(CURRENT_DIR, "glory.json")
 CLAN_HISTORY_FILE = os.path.join(CURRENT_DIR, "clan_history.json")
 USERS_FILE = os.path.join(CURRENT_DIR, "users.json")
-SESSIONS_FILE = os.path.join(CURRENT_DIR, "sessions.json")
 COUPONS_FILE = os.path.join(CURRENT_DIR, "coupons.json")
 NOTICES_FILE = os.path.join(CURRENT_DIR, "notices.json")
 TEAMS_DIR = os.path.join(CURRENT_DIR, "teams")
 TEMPLATES_DIR = os.path.join(CURRENT_DIR, "templates")
 ASSETS_DIR = os.path.join(CURRENT_DIR, "assets")
-
-# Persistent JSON records are stored in Neon PostgreSQL when DATABASE_URL is set.
-# Local JSON files remain as a one-time migration source and a local fallback
-# when DATABASE_URL is not configured.
-DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
-_PG_STORE_TABLE = "pranto_app_json_store"
-_PG_STORE_LOCK = threading.RLock()
-_PG_STORE_READY = False
-_JSON_MISSING = object()
-
-
-def _pg_connect():
-    if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL is not configured")
-    try:
-        import psycopg2
-    except ImportError as exc:
-        raise RuntimeError("PostgreSQL driver missing. Add psycopg2-binary to requirements.txt") from exc
-    return psycopg2.connect(DATABASE_URL, connect_timeout=15, sslmode="require")
-
-
-def _pg_init_store() -> None:
-    """Create the durable key/value table and safely import existing JSON files."""
-    global _PG_STORE_READY
-    if not DATABASE_URL or _PG_STORE_READY:
-        return
-    with _PG_STORE_LOCK:
-        if _PG_STORE_READY:
-            return
-        import psycopg2.extras
-        with _pg_connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"CREATE TABLE IF NOT EXISTS {_PG_STORE_TABLE} ("
-                    "store_key TEXT PRIMARY KEY, payload JSONB NOT NULL, "
-                    "updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"
-                )
-                # Import only when a key is absent in PostgreSQL; never overwrite
-                # database data with an older local file during later deploys.
-                legacy_files = {
-                    "users": USERS_FILE,
-                    "sessions": SESSIONS_FILE,
-                    "coupons": COUPONS_FILE,
-                    "notices": NOTICES_FILE,
-                    "glory": GLORY_FILE,
-                    "clan_history": CLAN_HISTORY_FILE,
-                }
-                for store_key, file_path in legacy_files.items():
-                    if not os.path.isfile(file_path):
-                        continue
-                    try:
-                        with open(file_path, "r", encoding="utf-8") as fp:
-                            legacy_data = json.load(fp)
-                        cur.execute(
-                            f"INSERT INTO {_PG_STORE_TABLE} (store_key, payload) VALUES (%s, %s) "
-                            "ON CONFLICT (store_key) DO NOTHING",
-                            (store_key, psycopg2.extras.Json(legacy_data)),
-                        )
-                    except Exception as exc:
-                        print_error(f"Could not migrate {os.path.basename(file_path)} to PostgreSQL: {exc}")
-                        raise
-        _PG_STORE_READY = True
-        print_success("Neon PostgreSQL storage is ready; legacy JSON migration checked.")
-
-
-def _pg_load_json(store_key: str, legacy_path: str):
-    if not DATABASE_URL:
-        return _JSON_MISSING
-    _pg_init_store()
-    with _pg_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"SELECT payload FROM {_PG_STORE_TABLE} WHERE store_key = %s",
-                (store_key,),
-            )
-            row = cur.fetchone()
-            if row is not None:
-                return row[0]
-            # No database row and no legacy file: caller will create its default.
-            if os.path.isfile(legacy_path):
-                with open(legacy_path, "r", encoding="utf-8") as fp:
-                    value = json.load(fp)
-                import psycopg2.extras
-                cur.execute(
-                    f"INSERT INTO {_PG_STORE_TABLE} (store_key, payload) VALUES (%s, %s) "
-                    "ON CONFLICT (store_key) DO NOTHING",
-                    (store_key, psycopg2.extras.Json(value)),
-                )
-                cur.execute(
-                    f"SELECT payload FROM {_PG_STORE_TABLE} WHERE store_key = %s",
-                    (store_key,),
-                )
-                row = cur.fetchone()
-                return row[0] if row else value
-    return _JSON_MISSING
-
-
-def _pg_save_json(store_key: str, value) -> None:
-    if not DATABASE_URL:
-        return
-    _pg_init_store()
-    import psycopg2.extras
-    with _pg_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"INSERT INTO {_PG_STORE_TABLE} (store_key, payload, updated_at) "
-                "VALUES (%s, %s, NOW()) "
-                "ON CONFLICT (store_key) DO UPDATE SET "
-                "payload = EXCLUDED.payload, updated_at = NOW()",
-                (store_key, psycopg2.extras.Json(value)),
-            )
 
 os.makedirs(TEAMS_DIR, exist_ok=True)
 os.makedirs(TEMPLATES_DIR, exist_ok=True)
@@ -277,10 +164,6 @@ def _normalize_server_url(url: Optional[str], region: str = "BD") -> str:
 
 
 _sessions: Dict[str, dict] = {}
-_sessions_loaded = False
-_sessions_lock = threading.RLock()
-_users_lock = threading.RLock()
-SESSION_TTL = 30 * 24 * 60 * 60  # 30 days; persisted server-side
 _team_states: Dict[str, dict] = {}
 _global_match_counter: Dict[str, int] = {}
 _global_match_lock = asyncio.Lock()
@@ -510,33 +393,25 @@ def _load_glory() -> int:
     global _glory_memo
     if _glory_memo is not None:
         return _glory_memo
-    try:
-        data = _pg_load_json("glory", GLORY_FILE)
-        if data is _JSON_MISSING and os.path.exists(GLORY_FILE):
+    if os.path.exists(GLORY_FILE):
+        try:
             with open(GLORY_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-        if isinstance(data, dict):
-            _glory_memo = int(data.get("glory", 0))
-            return _glory_memo
-    except Exception as exc:
-        print_error(f"Could not load glory from persistent storage: {exc}")
-        if DATABASE_URL:
-            raise
-    _glory_memo = 0
+                _glory_memo = int(data.get("glory", 0))
+                return _glory_memo
+        except Exception:
+            pass
     return 0
 
 
 def _save_glory(n: int) -> None:
     global _glory_memo
     _glory_memo = int(n)
-    payload = {"glory": int(n), "updated_at": datetime.now().isoformat()}
-    _pg_save_json("glory", payload)
     try:
         with open(GLORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(payload, f, separators=(",", ":"))
-    except Exception as exc:
-        if not DATABASE_URL:
-            print_error(f"Could not save glory.json: {exc}")
+            json.dump({"glory": n, "updated_at": datetime.now().isoformat()}, f, separators=(",", ":"))
+    except Exception:
+        pass
 
 
 async def add_glory(n: int = 1) -> int:
@@ -574,96 +449,73 @@ async def _get_total_match_count() -> int:
 
 # ==================== USERS & COUPONS ====================
 def load_users() -> dict:
+    if not os.path.exists(USERS_FILE):
+        default_users = {
+            "admin": {
+                "password": hashlib.sha256(ADMIN_PASSWORD.encode()).hexdigest(),
+                "is_admin": True,
+                "credits": 999999,
+                "guilds": [],
+                "created": time.time(),
+            }
+        }
+        save_users(default_users)
+        return default_users
     try:
-        data = _pg_load_json("users", USERS_FILE)
-        if data is _JSON_MISSING:
-            if not os.path.exists(USERS_FILE):
-                data = {
-                    "admin": {
-                        "password": hashlib.sha256(ADMIN_PASSWORD.encode()).hexdigest(),
-                        "is_admin": True,
-                        "credits": 999999,
-                        "guilds": [],
-                        "created": time.time(),
-                    }
+        with open(USERS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            # Ensure admin account is synced with ADMIN_PASSWORD ("PRANTO")
+            admin_pwd_hash = hashlib.sha256(ADMIN_PASSWORD.encode()).hexdigest()
+            if "admin" not in data or data.get("admin", {}).get("password") != admin_pwd_hash:
+                data["admin"] = {
+                    "password": admin_pwd_hash,
+                    "is_admin": True,
+                    "credits": 999999,
+                    "guilds": data.get("admin", {}).get("guilds", []),
+                    "created": data.get("admin", {}).get("created", time.time()),
                 }
-            else:
-                with open(USERS_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-        if not isinstance(data, dict):
-            raise ValueError("users.json must contain a JSON object")
-
-        # Keep existing admin balance/history; only refresh authentication settings.
-        admin = data.setdefault("admin", {})
-        admin.setdefault("credits", 999999)
-        admin.setdefault("guilds", [])
-        admin.setdefault("created", time.time())
-        admin["password"] = hashlib.sha256(ADMIN_PASSWORD.encode()).hexdigest()
-        admin["is_admin"] = True
-        save_users(data)
-        return data
-    except Exception as exc:
-        print_error(f"Could not load users from persistent storage: {exc}")
-        if DATABASE_URL:
-            raise
+                save_users(data)
+            return data
+    except Exception:
         return {}
 
 
 def save_users(users: dict):
-    _pg_save_json("users", users)
-    tmp = USERS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with open(USERS_FILE, "w", encoding="utf-8") as f:
         json.dump(users, f, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, USERS_FILE)
 
 
 def load_coupons() -> dict:
+    if not os.path.exists(COUPONS_FILE):
+        default_coupons = {
+            "PRANTO-PRO-GLORY": {"credits": 500, "created": time.time(), "used_by": None},
+            "PRANTO-WELCOME": {"credits": 50, "created": time.time(), "used_by": None},
+        }
+        save_coupons(default_coupons)
+        return default_coupons
     try:
-        data = _pg_load_json("coupons", COUPONS_FILE)
-        if data is not _JSON_MISSING:
-            return data if isinstance(data, dict) else {}
-        if not os.path.exists(COUPONS_FILE):
-            default_coupons = {
-                "PRANTO-PRO-GLORY": {"credits": 500, "created": time.time(), "used_by": None},
-                "PRANTO-WELCOME": {"credits": 50, "created": time.time(), "used_by": None},
-            }
-            save_coupons(default_coupons)
-            return default_coupons
         with open(COUPONS_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
-    except Exception as exc:
-        print_error(f"Could not load coupons: {exc}")
-        if DATABASE_URL:
-            raise
+    except Exception:
         return {}
 
 
 def save_coupons(coupons: dict):
-    _pg_save_json("coupons", coupons)
     with open(COUPONS_FILE, "w", encoding="utf-8") as f:
         json.dump(coupons, f, indent=2)
 
 
 def load_notices() -> list:
+    if not os.path.exists(NOTICES_FILE):
+        return []
     try:
-        data = _pg_load_json("notices", NOTICES_FILE)
-        if data is not _JSON_MISSING:
-            return data if isinstance(data, list) else []
-        if not os.path.exists(NOTICES_FILE):
-            return []
         with open(NOTICES_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
-    except Exception as exc:
-        print_error(f"Could not load notices: {exc}")
-        if DATABASE_URL:
-            raise
+    except Exception:
         return []
 
 
 def save_notices(notices: list):
-    _pg_save_json("notices", notices)
     with open(NOTICES_FILE, "w", encoding="utf-8") as f:
         json.dump(notices, f, indent=2)
 
@@ -673,75 +525,14 @@ def _hash_password(pw: str) -> str:
 
 
 def _make_session_token() -> str:
-    return secrets.token_urlsafe(48)
-
-
-def _load_sessions() -> None:
-    global _sessions_loaded
-    with _sessions_lock:
-        if _sessions_loaded:
-            return
-        try:
-            data = _pg_load_json("sessions", SESSIONS_FILE)
-            if data is _JSON_MISSING:
-                try:
-                    with open(SESSIONS_FILE, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                except FileNotFoundError:
-                    data = {}
-            now = time.time()
-            if isinstance(data, dict):
-                for token, record in data.items():
-                    if isinstance(record, dict) and float(record.get("expires_at", 0)) > now:
-                        _sessions[token] = record
-            _sessions_loaded = True
-        except Exception as exc:
-            print_error(f"Could not load sessions from persistent storage: {exc}")
-            if DATABASE_URL:
-                raise
-            _sessions_loaded = True
-
-
-def _save_sessions() -> None:
-    with _sessions_lock:
-        _pg_save_json("sessions", _sessions)
-        tmp = SESSIONS_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_sessions, f, separators=(",", ":"))
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, SESSIONS_FILE)
-
-
-def _new_session(username: str, is_admin: bool = False) -> str:
-    _load_sessions()
-    token = _make_session_token()
-    now = time.time()
-    with _sessions_lock:
-        _sessions[token] = {
-            "username": username,
-            "is_admin": bool(is_admin),
-            "created": now,
-            "expires_at": now + SESSION_TTL,
-        }
-        _save_sessions()
-    return token
+    return secrets.token_urlsafe(32)
 
 
 def _current_user(request):
-    _load_sessions()
     token = request.cookies.get("session")
-    if not token:
+    if not token or token not in _sessions:
         return None
-    with _sessions_lock:
-        record = _sessions.get(token)
-        if not record:
-            return None
-        if float(record.get("expires_at", 0)) <= time.time():
-            _sessions.pop(token, None)
-            _save_sessions()
-            return None
-        return record
+    return _sessions[token]
 
 
 # ==================== TEAMS STORAGE ====================
@@ -2927,35 +2718,26 @@ async def api_login(request):
     user_rec = users.get(u)
     if not user_rec or user_rec.get("password") != _hash_password(p):
         return aiohttp.web.json_response({"ok": False, "error": "Invalid credentials"})
-    tok = _new_session(u, user_rec.get("is_admin", False))
+    tok = _make_session_token()
+    _sessions[tok] = {"username": u, "is_admin": user_rec.get("is_admin", False)}
     resp = aiohttp.web.json_response({"ok": True, "is_admin": user_rec.get("is_admin", False)})
-    resp.set_cookie(
-        "session", tok, max_age=SESSION_TTL, httponly=True,
-        secure=request.secure, samesite="Lax", path="/"
-    )
+    resp.set_cookie("session", tok, max_age=86400 * 7, httponly=True)
     return resp
 
 
 async def api_logout(request):
-    _load_sessions()
     tok = request.cookies.get("session")
-    if tok:
-        with _sessions_lock:
-            _sessions.pop(tok, None)
-            _save_sessions()
+    if tok and tok in _sessions:
+        del _sessions[tok]
     resp = aiohttp.web.json_response({"ok": True})
-    resp.del_cookie("session", path="/")
+    resp.del_cookie("session")
     return resp
 
 
 async def api_me(request):
     s = _current_user(request)
     if not s:
-        return aiohttp.web.json_response(
-            {"ok": False, "error": "Not authenticated"},
-            status=401,
-            headers={"Cache-Control": "no-store"},
-        )
+        return aiohttp.web.json_response({"ok": False, "error": "Not authenticated"})
     users = load_users()
     user_rec = users.get(s["username"], {})
     return aiohttp.web.json_response({
@@ -2973,21 +2755,17 @@ async def api_redeem(request):
         return aiohttp.web.json_response({"ok": False, "error": "Not logged in"})
     body = await request.json()
     code = str(body.get("code", "")).strip().upper()
-    with _users_lock:
-        coupons = load_coupons()
-        if code not in coupons or coupons[code].get("used_by"):
-            return aiohttp.web.json_response({"ok": False, "error": "Invalid or expired coupon"})
-        users = load_users()
-        user = users.get(s["username"])
-        if not user:
-            return aiohttp.web.json_response({"ok": False, "error": "User account not found"}, status=404)
-        credits = max(0, int(coupons[code].get("credits", 0)))
-        user["credits"] = max(0, int(user.get("credits", 0))) + credits
-        coupons[code]["used_by"] = s["username"]
-        coupons[code]["used_at"] = time.time()
-        save_users(users)
-        save_coupons(coupons)
-    return aiohttp.web.json_response({"ok": True, "credits_added": credits, "new_balance": user["credits"]})
+    coupons = load_coupons()
+    if code not in coupons or coupons[code].get("used_by"):
+        return aiohttp.web.json_response({"ok": False, "error": "Invalid or expired coupon"})
+    credits = coupons[code].get("credits", 0)
+    coupons[code]["used_by"] = s["username"]
+    coupons[code]["used_at"] = time.time()
+    save_coupons(coupons)
+    users = load_users()
+    users[s["username"]]["credits"] = users[s["username"]].get("credits", 0) + credits
+    save_users(users)
+    return aiohttp.web.json_response({"ok": True, "credits_added": credits, "new_balance": users[s["username"]]["credits"]})
 
 
 async def api_start_guild(request):
@@ -3002,27 +2780,21 @@ async def api_start_guild(request):
         return aiohttp.web.json_response({"ok": False, "error": "Guild / Clan ID is required"})
     if bot_state.creating:
         return aiohttp.web.json_response({"ok": False, "error": "Another squad launch is already in progress. Wait a moment and retry."})
-    with _users_lock:
-        users = load_users()
-        u = users.get(s["username"])
-        balance = int(u.get("credits", 0)) if u else 0
-        if not u or balance < count:
-            return aiohttp.web.json_response({
-                "ok": False,
-                "error": f"Insufficient credits (Need {count}, Have {balance})"
-            }, status=400)
-        u["credits"] = balance - count
-        u.setdefault("guilds", []).append({
-            "guild_id": guild_id,
-            "clan_id": guild_id,
-            "count": count,
-            "region": region,
-            "at": time.time()
-        })
-        save_users(users)
-        credits_left = u["credits"]
+    users = load_users()
+    u = users.get(s["username"])
+    if not u or u.get("credits", 0) < count:
+        return aiohttp.web.json_response({"ok": False, "error": f"Insufficient credits (Need {count}, Have {u.get('credits', 0)})"})
+    u["credits"] -= count
+    u.setdefault("guilds", []).append({
+        "guild_id": guild_id,
+        "clan_id": guild_id,
+        "count": count,
+        "region": region,
+        "at": time.time()
+    })
+    save_users(users)
     asyncio.create_task(create_four_accounts(region, guild_id, count, "PRANTO", owner_username=s["username"]))
-    return aiohttp.web.json_response({"ok": True, "credits_left": credits_left})
+    return aiohttp.web.json_response({"ok": True, "credits_left": u["credits"]})
 
 
 async def api_teams(request):
@@ -3423,19 +3195,16 @@ def _load_clan_history() -> dict:
     now = time.time()
     if _clan_history_memo is not None and (now - _clan_history_memo_time) < _CLAN_HISTORY_MEMO_TTL:
         return _clan_history_memo
-    try:
-        d = _pg_load_json("clan_history", CLAN_HISTORY_FILE)
-        if d is _JSON_MISSING and os.path.exists(CLAN_HISTORY_FILE):
+    if os.path.exists(CLAN_HISTORY_FILE):
+        try:
             with open(CLAN_HISTORY_FILE, "r", encoding="utf-8") as f:
                 d = json.load(f)
-        if isinstance(d, dict):
-            _clan_history_memo = d
-            _clan_history_memo_time = now
-            return d
-    except Exception as exc:
-        print_error(f"Could not load clan history: {exc}")
-        if DATABASE_URL:
-            raise
+                if isinstance(d, dict):
+                    _clan_history_memo = d
+                    _clan_history_memo_time = now
+                    return d
+        except Exception:
+            pass
     return {}
 
 
@@ -3443,15 +3212,13 @@ def _save_clan_history(data: dict) -> None:
     global _clan_history_memo, _clan_history_memo_time
     _clan_history_memo = data
     _clan_history_memo_time = time.time()
-    _pg_save_json("clan_history", data)
     try:
         tmp = CLAN_HISTORY_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, separators=(",", ":"))
         os.replace(tmp, CLAN_HISTORY_FILE)
-    except Exception as exc:
-        if not DATABASE_URL:
-            print_error(f"Could not save clan history: {exc}")
+    except Exception:
+        pass
 
 
 def _jwt_is_fresh(tok: str, server_time: Any = None, cached_at: Any = None) -> Tuple[bool, str]:
@@ -3792,12 +3559,10 @@ async def api_admin_login(request):
         body = await request.json()
         if str(body.get("password", "")) != ADMIN_PASSWORD:
             return aiohttp.web.json_response({"ok": False, "error": "Incorrect admin password"})
-        token = _new_session("__admin__", True)
+        token = _make_session_token()
+        _sessions[token] = {"username": "__admin__", "is_admin": True, "created": time.time()}
         resp = aiohttp.web.json_response({"ok": True})
-        resp.set_cookie(
-            "session", token, max_age=SESSION_TTL, httponly=True,
-            secure=request.secure, samesite="Lax", path="/"
-        )
+        resp.set_cookie("session", token, max_age=86400, httponly=True, samesite="Lax")
         return resp
     except Exception as e:
         return aiohttp.web.json_response({"ok": False, "error": str(e)})
@@ -4153,8 +3918,6 @@ def create_web_app() -> aiohttp.web.Application:
 
 
 async def main():
-    if DATABASE_URL:
-        _pg_init_store()
     print_colored("========================================================", Colors.MAGENTA)
     print_colored("          J X E   B R   R A N K   G L O R Y             ", Colors.MAGENTA)
     print_colored("        Modern Web System - Free Fire Automation        ", Colors.CYAN)
